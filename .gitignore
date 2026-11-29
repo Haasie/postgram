@@ -9,3 +9,6 @@ benchmarks/fixtures/private-search-quality.labels.jsonl
 .worktrees/
 .amo-upload-uuid
 .DS_Store
+
+# Logbestand van update.sh (cron op haasieos), lokaal per host
+update.log
