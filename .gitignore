@@ -10,5 +10,8 @@ benchmarks/fixtures/private-search-quality.labels.jsonl
 .amo-upload-uuid
 .DS_Store
 
-# Logbestand van update.sh (cron op haasieos), lokaal per host
+# Logbestanden van de cron-scripts op haasieos (update.sh, groom), lokaal per host,
+# inclusief geroteerde varianten (update.log.1, postgram-groom.log.2.gz)
 update.log
+postgram-groom.log
+*.log.[0-9]*
