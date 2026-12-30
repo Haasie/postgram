@@ -3,7 +3,7 @@
   "name": "Postgram Web Clipper",
   "short_name": "Postgram",
   "description": "Capture the current page or a text selection and save it to your Postgram server.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "action": {
     "default_title": "Save to Postgram (click = capture page / selection)",
     "default_icon": {
