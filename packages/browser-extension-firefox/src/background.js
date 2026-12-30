@@ -7,12 +7,22 @@ const STORAGE_KEYS = {
   apiKey: 'pgm_api_key',
   visibility: 'pgm_visibility',
   owner: 'pgm_owner',
-  extraTags: 'pgm_extra_tags'
+  extraTags: 'pgm_extra_tags',
+  // URL -> entity id of pages clipped from this browser, so a second click updates.
+  clippedPages: 'pgm_clipped_pages'
 };
 
 const DEFAULT_TAGS = ['web-clip'];
 const DEFAULT_VISIBILITY = 'personal';
 const MAX_CONTENT_BYTES = 500_000;
+const MAX_REMEMBERED_PAGES = 1000;
+
+// One Markdown document holds all shortcuts: `## Category` headings with
+// `- [Name](url) note` items. Taskgram's "Snelkoppelingen" module reads the same one.
+const SHORTCUTS_TAG = 'snelkoppelingen';
+const SHORTCUTS_TITLE = 'Snelkoppelingen';
+const SHORTCUTS_INBOX = 'Nieuw';
+const SHORTCUT_LINE = /^\s*[-*+]\s+\[([^\]]+)\]\((\S+)\)/;
 
 async function getConfig() {
   const stored = await ext.storage.local.get([
@@ -106,7 +116,8 @@ async function ensureHostPermission(endpoint) {
   return has;
 }
 
-async function captureActiveTab(tab) {
+// Returns the config, or null after telling the user what is missing.
+async function getReadyConfig() {
   const config = await getConfig();
 
   if (!config.endpoint || !config.apiKey) {
@@ -116,7 +127,7 @@ async function captureActiveTab(tab) {
       true
     );
     await openOptions();
-    return;
+    return null;
   }
 
   if (!(await ensureHostPermission(config.endpoint))) {
@@ -126,8 +137,15 @@ async function captureActiveTab(tab) {
       true
     );
     await openOptions();
-    return;
+    return null;
   }
+
+  return config;
+}
+
+async function captureActiveTab(tab) {
+  const config = await getReadyConfig();
+  if (!config) return;
 
   if (isRestrictedUrl(tab.url)) {
     notify(
@@ -163,12 +181,14 @@ async function captureActiveTab(tab) {
   }
 
   try {
-    const entity = await postEntity(config, captured, tab);
+    const { entity, updated } = await saveCapture(config, captured, tab);
     await setBadge(tab.id, '✓', '#16a34a');
     clearBadgeAfter(tab.id, 3000);
     const summary = captured.isSelection
       ? 'Selection saved to Postgram'
-      : 'Page saved to Postgram';
+      : updated
+        ? 'Page updated in Postgram'
+        : 'Page saved to Postgram';
     notify(summary, `${captured.title} (${formatBytes(captured.content.length)})`);
     return entity;
   } catch (err) {
@@ -195,15 +215,13 @@ function formatBytes(n) {
   return `${(n / 1024 / 1024).toFixed(2)} MB`;
 }
 
-async function postEntity(config, captured, tab) {
-  const body = buildEntityBody(config, captured, tab);
-  const response = await fetch(`${config.endpoint}/api/entities`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${config.apiKey}`,
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify(body)
+async function apiRequest(config, method, path, body) {
+  const headers = { Authorization: `Bearer ${config.apiKey}` };
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  const response = await fetch(`${config.endpoint}${path}`, {
+    method: method,
+    headers: headers,
+    body: body === undefined ? undefined : JSON.stringify(body)
   });
 
   const text = await response.text();
@@ -215,13 +233,170 @@ async function postEntity(config, captured, tab) {
   }
 
   if (!response.ok) {
-    const message =
+    const error = new Error(
       (parsed && parsed.error && parsed.error.message) ||
-      `Postgram returned HTTP ${response.status}`;
-    throw new Error(message);
+        `Postgram returned HTTP ${response.status}`
+    );
+    error.status = response.status;
+    throw error;
   }
 
   return parsed;
+}
+
+// Selections are always stored separately. A page clipped before from this
+// browser is updated in place, unless it was deleted in the meantime.
+async function saveCapture(config, captured, tab) {
+  const body = buildEntityBody(config, captured, tab);
+  if (captured.isSelection) {
+    const created = await apiRequest(config, 'POST', '/api/entities', body);
+    return { entity: created.entity, updated: false };
+  }
+
+  const pageKey = `${config.endpoint} ${body.source}`;
+  const stored = await ext.storage.local.get([STORAGE_KEYS.clippedPages]);
+  const pages = stored[STORAGE_KEYS.clippedPages] || {};
+  const knownId = pages[pageKey];
+
+  if (knownId) {
+    const path = `/api/entities/${encodeURIComponent(knownId)}`;
+    try {
+      const current = await apiRequest(config, 'GET', path);
+      // Only content and metadata: tags or visibility may have been edited since.
+      const saved = await apiRequest(config, 'PATCH', path, {
+        version: current.entity.version,
+        content: body.content,
+        metadata: body.metadata
+      });
+      return { entity: saved.entity, updated: true };
+    } catch (err) {
+      if (err.status !== 404) throw err;
+    }
+  }
+
+  const created = await apiRequest(config, 'POST', '/api/entities', body);
+  delete pages[pageKey];
+  pages[pageKey] = created.entity.id;
+  const recent = Object.entries(pages).slice(-MAX_REMEMBERED_PAGES);
+  await ext.storage.local.set({
+    [STORAGE_KEYS.clippedPages]: Object.fromEntries(recent)
+  });
+  return { entity: created.entity, updated: false };
+}
+
+function normalizeUrl(value) {
+  try {
+    return new URL(value).href;
+  } catch {
+    return value;
+  }
+}
+
+// Pure: returns the new document, or null when the URL is already listed.
+function insertShortcut(content, title, url) {
+  const href = normalizeUrl(url);
+  const lines = content.replace(/\r\n?/g, '\n').split('\n');
+  const exists = lines.some((line) => {
+    const match = line.match(SHORTCUT_LINE);
+    return match !== null && normalizeUrl(match[2]) === href;
+  });
+  if (exists) return null;
+
+  // Square brackets would end the Markdown link text early.
+  const name =
+    String(title || '')
+      .replace(/\[/g, '(')
+      .replace(/\]/g, ')')
+      .replace(/\s+/g, ' ')
+      .trim() || new URL(href).hostname;
+  const item = `- [${name}](${href})`;
+
+  const isHeading = (line) => /^##\s/.test(line);
+  const inbox = lines.findIndex(
+    (line) => isHeading(line) && line.replace(/^##\s+/, '').trim() === SHORTCUTS_INBOX
+  );
+  if (inbox === -1) {
+    const first = lines.findIndex(isHeading);
+    const at = first === -1 ? lines.length : first;
+    const before = lines.slice(0, at).join('\n').trimEnd();
+    const after = lines.slice(at).join('\n');
+    return `${before ? `${before}\n\n` : ''}## ${SHORTCUTS_INBOX}\n${item}\n${after ? `\n${after}` : ''}`;
+  }
+
+  let end = inbox + 1;
+  while (end < lines.length && !isHeading(lines[end])) end += 1;
+  while (end > inbox + 1 && !lines[end - 1].trim()) end -= 1;
+  lines.splice(end, 0, item);
+  return lines.join('\n');
+}
+
+// Returns false when the URL was already in the list.
+async function saveShortcut(config, title, url) {
+  for (let attempt = 0; ; attempt += 1) {
+    const list = await apiRequest(
+      config,
+      'GET',
+      `/api/entities?type=document&tags=${SHORTCUTS_TAG}&limit=100`
+    );
+    // Same choice as Taskgram: the oldest document wins.
+    const doc = [...list.items].sort(
+      (a, b) =>
+        a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id)
+    )[0];
+    const content = insertShortcut(
+      (doc && doc.content) || `# ${SHORTCUTS_TITLE}\n`,
+      title,
+      url
+    );
+    if (content === null) return false;
+
+    if (!doc) {
+      await apiRequest(config, 'POST', '/api/entities', {
+        type: 'document',
+        content: content,
+        visibility: 'personal',
+        tags: [SHORTCUTS_TAG],
+        metadata: { title: SHORTCUTS_TITLE }
+      });
+      return true;
+    }
+
+    try {
+      await apiRequest(
+        config,
+        'PATCH',
+        `/api/entities/${encodeURIComponent(doc.id)}`,
+        { version: doc.version, content: content }
+      );
+      return true;
+    } catch (err) {
+      // Edited elsewhere between read and write: read again, never overwrite.
+      if (err.status !== 409 || attempt >= 2) throw err;
+    }
+  }
+}
+
+async function addShortcut(tab) {
+  const config = await getReadyConfig();
+  if (!config) return;
+
+  if (!/^https?:/i.test(tab.url || '')) {
+    notify('Cannot add this page', 'Only http(s) pages can be a shortcut.', true);
+    return;
+  }
+
+  await setBadge(tab.id, '…', '#2563eb');
+  try {
+    const added = await saveShortcut(config, tab.title, tab.url);
+    await setBadge(tab.id, added ? '✓' : '=', '#16a34a');
+    clearBadgeAfter(tab.id, 3000);
+    notify(added ? 'Shortcut added' : 'Already in your shortcuts', tab.title || tab.url);
+  } catch (err) {
+    console.error('Postgram: adding shortcut failed', err);
+    await setBadge(tab.id, '!', '#b91c1c');
+    clearBadgeAfter(tab.id, 5000);
+    notify('Adding shortcut failed', describeError(err), true);
+  }
 }
 
 function buildEntityBody(config, captured, tab) {
@@ -339,16 +514,33 @@ function capturePageContent() {
   };
 }
 
-ext.action.onClicked.addListener((tab) => {
-  if (!tab || typeof tab.id !== 'number') return;
-  captureActiveTab(tab).catch((err) => {
-    console.error('Postgram: unhandled capture error', err);
-  });
-});
+// Ignore a second click on the same tab while the first is still being saved.
+const busyTabs = new Set();
+
+async function runOncePerTab(tab, action) {
+  if (!tab || typeof tab.id !== 'number' || busyTabs.has(tab.id)) return;
+  busyTabs.add(tab.id);
+  try {
+    await action(tab);
+  } catch (err) {
+    console.error('Postgram: unhandled error', err);
+  } finally {
+    busyTabs.delete(tab.id);
+  }
+}
+
+ext.action.onClicked.addListener((tab) => runOncePerTab(tab, captureActiveTab));
 
 ext.runtime.onInstalled.addListener(async (details) => {
   try {
-    await ext.contextMenus.create({
+    // Also runs on update, when the old items still exist.
+    await ext.contextMenus.removeAll();
+    ext.contextMenus.create({
+      id: 'postgram-shortcut',
+      title: 'Add page to shortcuts',
+      contexts: ['action', 'page']
+    });
+    ext.contextMenus.create({
       id: 'postgram-options',
       title: 'Postgram options…',
       contexts: ['action']
@@ -364,8 +556,11 @@ ext.runtime.onInstalled.addListener(async (details) => {
 
 ext.contextMenus &&
   ext.contextMenus.onClicked &&
-  ext.contextMenus.onClicked.addListener((info) => {
+  ext.contextMenus.onClicked.addListener((info, tab) => {
     if (info.menuItemId === 'postgram-options') {
-      openOptions();
+      return openOptions();
+    }
+    if (info.menuItemId === 'postgram-shortcut') {
+      return runOncePerTab(tab, addShortcut);
     }
   });

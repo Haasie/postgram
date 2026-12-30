@@ -143,6 +143,12 @@ To reopen the options page later: right-click the toolbar icon →
 
 - **Capture entire page**: click the toolbar icon on any page.
 - **Capture selection**: highlight text, then click the toolbar icon.
+- **Add to shortcuts**: right-click the page or the toolbar icon →
+  **Add page to shortcuts**. Only the title and URL are stored.
+
+Clicking again on a page you clipped before from this browser updates that
+clip instead of creating a second one. Selections are always stored
+separately.
 
 The extension decides automatically:
 
@@ -176,7 +182,13 @@ Each capture is POSTed to `POST {endpoint}/api/entities` with:
 }
 ```
 
-Content is truncated at ~500 KB; hidden elements (`<script>`, `<style>`,
+Shortcuts all live in one document (`type: document`, tag
+`snelkoppelingen`, `visibility: personal`) that Taskgram's Snelkoppelingen
+module shows. New ones are added as `- [title](url)` under `## Nieuw`; a URL
+that is already listed is not added again. The API key therefore needs
+`read,write` and access to `personal`.
+
+Clipped content is truncated at ~500 KB; hidden elements (`<script>`, `<style>`,
 `<iframe>`, `<nav>`, `<header>`, `<footer>`, `<aside>`, `aria-hidden`
 nodes, and ARIA `navigation` / `banner` / `contentinfo` roles) are
 stripped.
@@ -187,8 +199,7 @@ stripped.
   clicked on.
 - `storage` — to persist endpoint + API key locally.
 - `notifications` — for capture feedback (best-effort).
-- `contextMenus` — to expose "Postgram options…" via right-click on the
-  icon.
+- `contextMenus` — for "Add page to shortcuts" and "Postgram options…".
 - `optional_host_permissions: http://*/* https://*/*` — **not** granted
   up front. The options page requests only the origin you configured.
 
